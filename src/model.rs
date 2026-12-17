@@ -224,6 +224,21 @@ impl ReflexEngine {
         self.escalation_threshold
     }
 
+    #[inline]
+    pub fn trunk_weights(&self) -> (&[f32], &[f32]) {
+        (&self.trunk_w, &self.trunk_b)
+    }
+
+    #[inline]
+    pub fn head_weights(&self) -> (&[f32], &[f32]) {
+        (&self.head_w, &self.head_b)
+    }
+
+    #[inline]
+    pub fn temperatures(&self) -> &[f32] {
+        &self.temperatures
+    }
+
     /// Return a copy of this engine with Tier-0 early-exit disabled so every
     /// request runs through the full Tier-1 Wide+Deep shared trunk.
     pub fn without_tier0(&self) -> Self {

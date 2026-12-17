@@ -182,7 +182,26 @@ pub fn encode_text(text: &str, out: &mut SignalFrame) {
 /// into a 64-byte aligned [`SignalFrame`].
 pub fn encode_record(rec: &RecordView<'_>, out: &mut SignalFrame) {
     out.reset();
-    let f = &mut out.features;
+    let (record_hash, total_bytes) = encode_record_into_slice(rec, &mut out.features);
+    out.ja4h_hash = record_hash;
+    out.bytes_scanned = total_bytes;
+}
+
+/// Encode raw UTF-8 text into a caller-supplied feature slice (`len >= DENSE_DIM`)
+/// in a single pass with zero heap allocations.
+#[inline]
+pub fn encode_text_into_slice(text: &str, out_features: &mut [f32]) {
+    let rec = RecordView::from_text(text);
+    encode_record_into_slice(&rec, out_features);
+}
+
+/// Encode a general [`RecordView`] into any caller-supplied feature slice
+/// (`len >= DENSE_DIM`) in a single pass with zero heap allocations.
+/// Returns `(record_hash, bytes_scanned)`.
+pub fn encode_record_into_slice(rec: &RecordView<'_>, f: &mut [f32]) -> (u64, u32) {
+    assert!(f.len() >= DENSE_DIM, "feature slice must be at least DENSE_DIM floats");
+    f.fill(0.0);
+    let sketch_dim = f.len() - DENSE_DIM;
 
     // Slots 0..16 belong to caller-provided numeric features untouched.
     f[..16].copy_from_slice(&rec.numerics);
@@ -275,17 +294,18 @@ pub fn encode_record(rec: &RecordView<'_>, out: &mut SignalFrame) {
         for &c in vb {
             vh = mix64(vh ^ (c.to_ascii_lowercase() as u64));
         }
-        let idx = (vh as usize) % SKETCH_DIM;
-        let sign = if (vh >> 63) == 0 { 1.5f32 } else { -1.5f32 };
-        f[DENSE_DIM + idx] += sign;
+        if sketch_dim > 0 {
+            let idx = (vh as usize) % sketch_dim;
+            let sign = if (vh >> 63) == 0 { 1.5f32 } else { -1.5f32 };
+            f[DENSE_DIM + idx] += sign;
 
-        hash_words_into_sketch(vb, kseed.rotate_left(13), &mut f[DENSE_DIM..]);
-        hash_ngrams_into_sketch(vb, kseed.rotate_left(29), &mut f[DENSE_DIM..]);
+            hash_words_into_sketch(vb, kseed.rotate_left(13), &mut f[DENSE_DIM..]);
+            hash_ngrams_into_sketch(vb, kseed.rotate_left(29), &mut f[DENSE_DIM..]);
+        }
     }
 
     normalize_sketch(&mut f[DENSE_DIM..]);
-    out.ja4h_hash = record_hash;
-    out.bytes_scanned = total_bytes as u32;
+    (record_hash, total_bytes as u32)
 }
 
 // ============================================================================
@@ -457,7 +477,18 @@ impl<'a> RequestView<'a> {
 /// into a 64-byte aligned [`SignalFrame`] with zero heap allocations.
 pub fn encode_request(req: &RequestView<'_>, out: &mut SignalFrame) {
     out.reset();
-    let f = &mut out.features;
+    let (ja4h, flags, bytes_scanned) = encode_request_into_slice(req, &mut out.features);
+    out.ja4h_hash = ja4h;
+    out.fast_flags = flags;
+    out.bytes_scanned = bytes_scanned;
+}
+
+/// Fused single-pass HTTP request encoder writing directly into any caller-supplied
+/// feature slice (`len >= DENSE_DIM`) with zero heap allocations.
+/// Returns `(ja4h_hash, fast_flags, bytes_scanned)`.
+pub fn encode_request_into_slice(req: &RequestView<'_>, f: &mut [f32]) -> (u64, u32, u32) {
+    assert!(f.len() >= DENSE_DIM, "feature slice must be at least DENSE_DIM floats");
+    f.fill(0.0);
 
     // -- Structural method / version / path shape --
     f[0] = match req.method {
@@ -527,7 +558,7 @@ pub fn encode_request(req: &RequestView<'_>, out: &mut SignalFrame) {
         let nb = name.as_bytes();
         let vb = value.as_bytes();
 
-        // Preserve wire order in the JA4H hash—headless clients often send
+        // Preserve wire order in the JA4H hash; headless clients often send
         // valid header names in a dead-giveaway alphabetical order.
         for &c in nb {
             ja4h ^= c.to_ascii_lowercase() as u64;
@@ -687,9 +718,7 @@ pub fn encode_request(req: &RequestView<'_>, out: &mut SignalFrame) {
         flags |= FLAG_VERIFIED_IDENTITY;
     }
 
-    out.ja4h_hash = ja4h;
-    out.fast_flags = flags;
-    out.bytes_scanned = (path_b.len() + query_b.len() + body_b.len()) as u32;
+    (ja4h, flags, (path_b.len() + query_b.len() + body_b.len()) as u32)
 }
 
 /// L2-normalize the sketch channels so a 20-byte URL and a 4 KiB payload live

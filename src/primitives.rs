@@ -18,7 +18,7 @@ pub trait ChoiceEnum: Copy + Eq + core::fmt::Debug {
     fn as_str(self) -> &'static str;
 }
 
-/// Binary proposition output (`Noul` — calibrated yes/no probability in `[0.0, 1.0]`).
+/// Binary proposition output (`Noul`: calibrated yes/no probability in `[0.0, 1.0]`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoulAnswer {
@@ -240,6 +240,7 @@ pub enum CascadeTier {
 
 /// Zero-allocation stack-resident output container holding all head answers from
 /// a single forward pass.
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct DecisionFrame {
     pub heads: [HeadOutput; MAX_HEADS],

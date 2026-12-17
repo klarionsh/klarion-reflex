@@ -7,9 +7,9 @@
 //! Instead of generating text token-by-token (or paying a 50–500 ms network
 //! round-trip to a remote decision API), Reflex runs a single non-autoregressive
 //! Wide+Deep pass locally in your process and decodes arbitrary combinations of
-//! calibrated **`Choice`**, **`Score`**, and **`Noul`** heads simultaneously —
+//! calibrated **`Choice`**, **`Score`**, and **`Noul`** heads simultaneously,
 //! with **zero heap allocations on the hot path**, L1-resident SIMD weights, a
-//! 2-tier early-exit cascade, and a C/C++20 ABI.
+//! 2-tier early-exit cascade, and a C11/C++20 ABI.
 //!
 //! Use it for any classification or routing problem (support triage, abuse/bot
 //! filtering, cache-bypass routing, agent tool selection, fraud scoring, or
@@ -42,7 +42,8 @@ pub mod simd;
 pub mod train;
 
 pub use features::{
-    encode_record, encode_request, encode_text, HttpMethod, RecordView, RequestView, SignalFrame,
+    encode_record, encode_record_into_slice, encode_request, encode_request_into_slice,
+    encode_text, encode_text_into_slice, HttpMethod, RecordView, RequestView, SignalFrame,
     DENSE_DIM, FEATURE_DIM, MAX_SCAN_BYTES, SKETCH_DIM,
 };
 pub use format::{FormatError, WeightEncoding, KREF_MAGIC, KREF_VERSION};

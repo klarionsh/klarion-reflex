@@ -1,0 +1,7 @@
+variant,macs,ns_per_req,ps_per_mac,speedup_vs_scalar_t1,w64_p50_ns,w64_p95_ns,w64_p99_ns,w64_p999_ns
+scalar_libm,4864,771.93,158.70,1.00,,,,
+neon_libm,4864,253.47,52.11,3.05,,,,
+neon_fast_bare,4864,280.14,57.59,2.76,,,,
+reflex_api_tier1,4864,306.26,62.96,2.52,294.92,354.81,437.50,662.77
+reflex_api_tier0_hit,1536,173.07,112.67,4.46,166.02,188.16,275.39,597.00
+reflex_api_tier0_miss,6400,490.36,76.62,1.57,472.66,559.25,684.25,1086.59

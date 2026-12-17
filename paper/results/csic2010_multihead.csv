@@ -1,0 +1,3 @@
+mode,anom_acc_mean,anom_acc_std,anom_f1_mean,anom_f1_std,surface_acc_mean,surface_acc_std,tier_acc_mean,tier_acc_std,frame_ns,weight_kib,paired_df1_mean,paired_df1_std
+joint_3head,0.9139,0.0038,0.8246,0.0065,0.9995,0.0006,0.9833,0.0008,269.42,18.16,0.0209,0.0136
+independent_3x,0.9099,0.0038,0.8038,0.0107,0.9960,0.0080,0.9838,0.0025,658.96,50.41,,

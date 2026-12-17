@@ -1,6 +1,6 @@
 //! Hand-rolled SIMD kernels and fast math for L1-resident inference.
 //!
-//! Nothing fancy or magical here—just keeping vectors 64-byte aligned, tiling
+//! Nothing fancy or magical here: just keeping vectors 64-byte aligned, tiling
 //! GEMV 4 output rows at a time so `x` stays in registers instead of thrashing
 //! L1 load ports, and avoiding `libm` calls on the hot path with a range-reduced
 //! polynomial `fast_exp`. Falls back cleanly to 4-way unrolled scalar code on
@@ -416,10 +416,10 @@ pub fn hard_swish_inplace(v: &mut [f32]) {
     }
 }
 
-/// Fast range-reduced `exp(x)` with relative error `< 2e-5` across `[-20, 20]`.
+/// Fast range-reduced `exp(x)` with relative error `< 5e-6` across `[-20, 20]`.
 ///
 /// Splits `x = k*ln(2) + f` with `|f| <= ln(2)/2`, evaluates `exp(f)` with a
-/// 4th-order Horner polynomial, and scales by `2^k` straight into the IEEE-754
+/// 5th-order Horner polynomial, and scales by `2^k` straight into the IEEE-754
 /// exponent bits. We clamp `x` to `[-80, 80]` first so the exponent shift can
 /// never underflow into subnormals or overflow into NaN.
 #[inline(always)]
@@ -432,8 +432,11 @@ pub fn fast_exp(x: f32) -> f32 {
     let k = z.round();
     let f = x - k * LN2;
 
-    // Degree-4 minimax Taylor/Horner polynomial on [-ln(2)/2, ln(2)/2]
-    let poly = 1.0 + f * (1.0 + f * (0.5 + f * (0.166_666_67 + f * 0.041_666_668)));
+    // Degree-5 Horner Taylor polynomial on [-ln(2)/2, ln(2)/2] (max rel err < 5e-6)
+    let poly = 1.0
+        + f * (1.0
+            + f * (0.5
+                + f * (0.166_666_67 + f * (0.041_666_668 + f * 0.008_333_334))));
 
     // Exact 2^k via IEEE-754 exponent bit manipulation
     let ki = k as i32;
@@ -566,12 +569,12 @@ mod tests {
 
     #[test]
     fn fast_exp_accuracy() {
-        for i in -120..=120 {
-            let x = (i as f32) * 0.1;
+        for i in -2000..=2000 {
+            let x = (i as f32) * 0.01;
             let exact = x.exp();
             let approx = fast_exp(x);
-            let rel = (exact - approx).abs() / exact.max(1e-12);
-            assert!(rel < 2e-4, "x={x} exact={exact} approx={approx} rel={rel}");
+            let rel = (exact - approx).abs() / exact.max(1e-30);
+            assert!(rel < 5e-6, "x={x} exact={exact} approx={approx} rel={rel}");
         }
     }
 

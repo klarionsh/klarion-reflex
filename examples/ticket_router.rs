@@ -1,7 +1,7 @@
 //! General-purpose example: routing incoming support messages into typed
 //! `Choice` + `Score` + `Noul` heads locally in sub-microsecond latency.
 //!
-//! Shows how Klarion Reflex works for any domain—not just web security.
+//! Shows how Klarion Reflex works for any domain, not just web security.
 
 use klarion_reflex::{
     define_choice, train_reflex, HeadTarget, RecordView, Schema, TrainConfig, TrainingSample,

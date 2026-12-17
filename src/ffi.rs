@@ -1,12 +1,19 @@
 //! Stable C11 FFI for embedding Klarion Reflex in C++, C, Go, Python, and Node.js.
 
-use core::ffi::{c_char, CStr};
+use core::ffi::c_char;
 use core::slice;
+use std::sync::OnceLock;
 
 use crate::features::{HttpMethod, RequestView, SignalFrame};
 use crate::model::{EvalScratch, ReflexEngine};
-use crate::preset::{decode_web_verdict, default_klarion_engine};
+use crate::preset::{decode_web_verdict, default_klarion_engine, klarion_web_schema};
 use crate::primitives::DecisionFrame;
+
+#[inline]
+fn klarion_web_fingerprint() -> u64 {
+    static FP: OnceLock<u64> = OnceLock::new();
+    *FP.get_or_init(|| klarion_web_schema().fingerprint)
+}
 
 /// Opaque handle to a compiled [`ReflexEngine`].
 pub struct KlarionReflexHandle {
@@ -105,7 +112,8 @@ pub unsafe extern "C" fn klarion_reflex_free(handle: *mut KlarionReflexHandle) {
 }
 
 /// Classify a [`KlarionRequestC`] with the `klarion-web-v1` schema into `out`.
-/// Returns `0` on success, `-1` on invalid pointer.
+/// Returns `0` on success, `-1` on invalid pointer, `-2` if the loaded engine's
+/// schema does not match `klarion-web-v1`.
 ///
 /// # Safety
 /// `handle`, `req`, and `out` must be valid non-null pointers.
@@ -119,6 +127,9 @@ pub unsafe extern "C" fn klarion_reflex_classify_web(
         return -1;
     }
     let engine = &(*handle).engine;
+    if engine.schema().fingerprint != klarion_web_fingerprint() {
+        return -2;
+    }
     let r = &*req;
 
     let method = HttpMethod::from_bytes(ptr_bytes(r.method as *const u8, r.method_len));
@@ -131,7 +142,9 @@ pub unsafe extern "C" fn klarion_reflex_classify_web(
         .with_body(body)
         .with_verified_identity(r.has_verified_identity != 0)
         .with_burst_rpm(r.recent_burst_rpm);
-    view.query = query;
+    if !query.is_empty() {
+        view.query = query;
+    }
 
     if !r.headers.is_null() && r.headers_len > 0 {
         let hdrs = slice::from_raw_parts(r.headers, r.headers_len);
@@ -177,6 +190,9 @@ pub unsafe extern "C" fn klarion_reflex_classify_features(
         return -1;
     }
     let engine = &(*handle).engine;
+    if engine.schema().fingerprint != klarion_web_fingerprint() {
+        return -2;
+    }
     let mut signal = SignalFrame::default();
     let src = slice::from_raw_parts(features_128, 128);
     signal.features.copy_from_slice(src);
@@ -234,13 +250,9 @@ unsafe fn ptr_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 }
 
 unsafe fn ptr_str<'a>(ptr: *const c_char, len: usize) -> &'a str {
-    if ptr.is_null() {
+    if ptr.is_null() || len == 0 {
         return "";
     }
-    if len == 0 {
-        CStr::from_ptr(ptr).to_str().unwrap_or("")
-    } else {
-        let bytes = slice::from_raw_parts(ptr as *const u8, len);
-        core::str::from_utf8(bytes).unwrap_or("")
-    }
+    let bytes = slice::from_raw_parts(ptr as *const u8, len);
+    core::str::from_utf8(bytes).unwrap_or("")
 }

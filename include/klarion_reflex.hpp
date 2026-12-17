@@ -66,31 +66,57 @@ public:
         other.handle_ = nullptr;
     }
 
-    KlarionWebVerdictC classify(const Request &req) const noexcept {
+    ReflexGuard &operator=(ReflexGuard &&other) noexcept {
+        if (this != &other) {
+            klarion_reflex_free(handle_);
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    int32_t try_classify(const Request &req, KlarionWebVerdictC &out) const noexcept {
         KlarionRequestC c_req{};
-        c_req.method = req.method.data();
+        c_req.method = req.method.empty() ? nullptr : req.method.data();
         c_req.method_len = req.method.size();
-        c_req.path = req.path.data();
+        c_req.path = req.path.empty() ? nullptr : req.path.data();
         c_req.path_len = req.path.size();
-        c_req.query = req.query.data();
+        c_req.query = req.query.empty() ? nullptr : req.query.data();
         c_req.query_len = req.query.size();
         c_req.http_version = req.http_version;
         c_req.has_verified_identity = req.has_verified_identity ? 1 : 0;
         c_req.recent_burst_rpm = req.recent_burst_rpm;
-        c_req.headers = req.headers.data();
+        c_req.headers = req.headers.empty() ? nullptr : req.headers.data();
         c_req.headers_len = req.headers.size();
-        c_req.body = reinterpret_cast<const uint8_t *>(req.body.data());
+        c_req.body = req.body.empty()
+            ? nullptr
+            : reinterpret_cast<const uint8_t *>(req.body.data());
         c_req.body_len = req.body.size();
+        return klarion_reflex_classify_web(handle_, &c_req, &out);
+    }
 
+    KlarionWebVerdictC classify(const Request &req) const noexcept {
         KlarionWebVerdictC out{};
-        klarion_reflex_classify_web(handle_, &c_req, &out);
+        if (try_classify(req, out) != 0) {
+            out.action = KLARION_ACTION_CHALLENGE;
+            out.needs_escalation = 1;
+        }
         return out;
+    }
+
+    int32_t try_classify_features(
+        const std::array<float, 128> &features,
+        KlarionWebVerdictC &out) const noexcept {
+        return klarion_reflex_classify_features(handle_, features.data(), &out);
     }
 
     KlarionWebVerdictC classify_features(
         const std::array<float, 128> &features) const noexcept {
         KlarionWebVerdictC out{};
-        klarion_reflex_classify_features(handle_, features.data(), &out);
+        if (try_classify_features(features, out) != 0) {
+            out.action = KLARION_ACTION_CHALLENGE;
+            out.needs_escalation = 1;
+        }
         return out;
     }
 

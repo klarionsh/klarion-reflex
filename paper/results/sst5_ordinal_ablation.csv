@@ -1,0 +1,3 @@
+head_type,bytes,kib,mae_mean,mae_std,rmse_mean,rmse_std,exact_mean,exact_std,within1_mean,within1_std,ece_mean,ece_std
+ordinal_score,17905,17.49,1.1128,0.0026,1.2867,0.0016,0.2957,0.0097,0.6567,0.0158,0.01198,0.00486
+onehot_choice,17906,17.49,1.1151,0.0025,1.2881,0.0021,0.2955,0.0117,0.6543,0.0085,0.01289,0.00646

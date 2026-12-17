@@ -1,0 +1,631 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[margin=0.88in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{upquote}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{kblue}{HTML}{1D4ED8}
+\definecolor{kteal}{HTML}{0F766E}
+\definecolor{kamber}{HTML}{B45309}
+\definecolor{kred}{HTML}{B91C1C}
+\definecolor{kslate}{HTML}{334155}
+\definecolor{kbg}{HTML}{F8FAFC}
+\definecolor{kborder}{HTML}{CBD5E1}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{kbg},
+  frame=single,
+  rulecolor=\color{kborder},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\title{\textbf{Klarion Reflex: An L1-Resident, Zero-Allocation System-1 Multi-Head Classifier Architecture for High-Throughput Web Requests}}
+
+\author{
+  Hornoiu Dragos Ionut \\
+  Klarion Security \\
+  \texttt{security@klarion.sh} \\
+  \texttt{https://github.com/klarionsh/klarion-reflex}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Production services often use discriminative ``System-1'' decision models to map unstructured context directly to calibrated typed outputs (categorical choices, ordinal scores, and binary probabilities) in a single non-autoregressive pass. Remote System-1 APIs avoid autoregressive text generation, but their 70 to 500\,ms network round-trips are too slow for inline HTTP proxies, edge middleware, and high-throughput request routers operating on microsecond budgets.
+
+We present \textbf{Klarion Reflex}, a general-purpose, zero-dependency Rust classifier architecture (with a C11 and C++20 ABI) that runs calibrated multi-head classification inside L1-resident CPU cache. Reflex combines three co-designed layers: (1) a zero-copy, bounded-body Fused Single-Pass Feature Encoder (FSPFE) mapping raw text, structured records, or HTTP requests into a 64-byte-aligned signal frame with zero heap allocations; (2) a Wide+Deep shared trunk with a fused 4-row-tiled SIMD head bank that amortizes parallel \texttt{Choice}, \texttt{Score}, and \texttt{Noul} heads across one forward pass; and (3) a three-tier confidence cascade spanning an early-exit linear Tier-0 path, a non-linear Tier-1 trunk, and confidence-gated escalation.
+
+On an Apple M2 Pro (\texttt{aarch64} NEON, 128\,KiB P-core L1d), Reflex evaluates four parallel heads (12 logits) over a pre-extracted frame in 173.1\,ns on a Tier-0 exit and 306.3\,ns at Tier-1 (63.0\,ps/MAC), with strictly zero heap allocations verified across 10,000 consecutive calls on all Rust and C11 FFI hot paths. Sharing one trunk across 12 parallel heads runs $6.02\times$ faster than 12 independent engines (49.7\,ns/head vs.\ 299.1\,ns/head). We evaluate accuracy, calibration, wire quantization, and cache scaling on CSIC 2010 HTTP (97,065 requests), AG News (127,600 articles), and SST-5 (11,855 ordinal sentences). On CSIC 2010, a $D=128$ model (4.55\,KiB \texttt{int8} on the wire, 16.98\,KiB \texttt{f32} \texttt{.kref}) reaches 90.88\% accuracy (79.56\% F1, 0.9651 ROC-AUC) at 2.04\,$\mu$s median single-request HTTP latency (2.18\,M req/s across 10 threads on 4,096 rotating requests). Jointly training three CSIC heads (\texttt{Noul} plus two request-derived auxiliary heads) across 5 seeds cuts frame latency by $2.45\times$ and RAM by $2.78\times$ while lifting anomaly F1 by $2.09 \pm 1.36$ points. Escalating the lowest-confidence 12.7\% of CSIC traffic to a local full-split $D=1024$ Tier-2 model lifts live-timed combined F1 from 79.56\% to 85.21\% at 4.54\,$\mu$s mean latency. Mapping the 128\,KiB P-core L1d cache cliff across $D \in \{128,\dots,4096\}$ reaches 87.22\% on AG News and 94.93\% / 89.32\% F1 on CSIC 2010.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Production web services make thousands of routing and filtering decisions per second: separating human browsers from automated scraping agents, prioritizing support tickets, deciding whether to bypass an origin cache, flagging credential stuffing bursts, or dispatching agent tool calls. Generative large language models (LLMs) are poorly suited for these inline decisions. Token-by-token decoding outputs unstructured strings that must be constrained or parsed, exhibits high tail latency, and runs in hundreds of milliseconds to seconds.
+
+Discriminative ``System-1'' models~\cite{kahneman2011thinking,typesafe2026jev} simplify application code by dropping text generation. Given an input state and a schema of typed heads (categorical \texttt{Choice}, ordered ordinal \texttt{Score}, and binary probability \texttt{Noul}), a single non-autoregressive pass evaluates every head in parallel and returns calibrated probabilities. Application logic branches directly on typed results rather than regex-parsed text.
+
+For inline web infrastructure, network round-trips remain the bottleneck. Even a 70\,ms cloud API call cannot sit in the hot path of an L7 reverse proxy, an Axum or Envoy filter, or an edge worker serving 100,000 to 1,000,000 requests per second per host. Deploying local transformer runtimes (such as DistilBERT~\cite{sanh2019distilbert} on CPU) removes the network hop but introduces tens to hundreds of megabytes of weights, allocator churn, and multi-millisecond latencies.
+
+We ask how much of the calibrated multi-head System-1 interface survives when the entire pipeline, from raw borrowed HTTP bytes to typed decisions, runs with zero heap allocations inside L1-resident CPU SIMD.
+
+\paragraph{Contributions.}
+We design, implement, and release \textbf{Klarion Reflex}, a general-purpose classifier architecture in zero-dependency Rust with a C11/C++20 ABI. Our work makes four contributions:
+\begin{enumerate}
+  \item \textbf{Zero-allocation multi-head System-1 architecture.} We combine a bounded-body single-pass feature encoder (FSPFE), a Wide+Deep shared trunk~\cite{cheng2016wide}, and a fused SIMD multi-head bank into stack-allocated, 64-byte-aligned structs. A counting \texttt{\#[global\_allocator]} test verifies strictly zero heap allocations across HTTP, text, record, and C11 FFI entry points.
+  \item \textbf{Three-tier calibrated cascade and \texttt{.kref} wire format.} We pair a linear Tier-0 early-exit path, a non-linear Tier-1 shared trunk, and confidence-gated escalation~\cite{guo2017calibration,geifman2017selective}. Models serialize to a CRC32-checked binary format (\texttt{.kref}) supporting per-row symmetric \texttt{int8} wire compression ($3.73\times$ smaller on disk/network, dequantized to \texttt{f32} at load time) and atomic live hot-swapping.
+  \item \textbf{Hardware-level ablations.} On Apple M2 Pro (\texttt{aarch64} NEON), we isolate the speedups of 4-row-tiled double-pumped GEMV ($3.05\times$ over scalar on identical weights), portable polynomial math vs.\ platform \texttt{libm}, measured multi-head amortization ($6.02\times$ at 12 heads), fixed-duration multi-core scaling across 4,096 rotating HTTP requests (31.04\,M frames/s and 2.18\,M end-to-end HTTP req/s across 10 threads), and \texttt{LiveReflex} lock overhead (6--9\%).
+  \item \textbf{Empirical study on real public benchmarks.} We evaluate Klarion Reflex on CSIC 2010 HTTP (97,065 requests, including dense-vs-sketch ablations, a 5-seed 3-head joint benchmark, and a live-timed local $D=128 \rightarrow D=1024$ two-stage cascade), AG News (127,600 articles), and 5-seed SST-5 (11,855 ordinal sentences), alongside matched-optimizer $D=4096$ linear baselines and measurements of the 128\,KiB P-core L1d cache cliff.
+\end{enumerate}
+
+Feature hashing~\cite{weinberger2009feature,charikar2002finding}, Wide+Deep networks~\cite{cheng2016wide}, temperature scaling~\cite{guo2017calibration}, unimodal ordinal soft labels~\cite{diaz2019soft}, and early-exit cascades~\cite{teerapittayanon2016branchynet} are established techniques. Our contribution is co-designing them into a single, zero-dependency, compile-time-typed engine suited for sub-microsecond to low-microsecond web traffic.
+
+\section{Background and Related Work}
+\label{sec:related}
+
+\paragraph{Discriminative System-1 models.}
+Drawing on dual-process cognition~\cite{kahneman2011thinking}, systems such as TypeSafe AI's Jev~\cite{typesafe2026jev} separate fast discriminative classification (System-1) from slow autoregressive reasoning (System-2). Callers send input state and a map of typed heads (\texttt{Choice}, \texttt{Score}, \texttt{Noul}) and receive calibrated probabilities in one pass. Klarion Reflex adopts this multi-head contract, binds outputs to compile-time Rust enums via \texttt{define\_choice!}, and moves execution from a remote 70 to 500\,ms API into the caller's process.
+
+\paragraph{Hashed linear, online, and shallow text models.}
+Feature hashing~\cite{weinberger2009feature} (popularized in production by Vowpal Wabbit) and Count-Sketch~\cite{charikar2002finding} project arbitrary token and $n$-gram streams into fixed-width vectors without maintaining a runtime vocabulary table. fastText~\cite{joulin2017bag} pairs bag-of-$n$-gram hashing with a low-rank linear projection to classify short text rapidly on CPU, and \texttt{FastText.zip}~\cite{joulin2016fasttextzip} applies product quantization and pruning to compress AG News models below 100\,KiB (down to $\sim$64\,KiB at 91--92\% accuracy). Reflex adopts tokenizer-free hashing, adds a 32-channel dense telemetry bank for structured records and HTTP headers, and pairs it with a non-linear HardSwish~\cite{howard2019searching} trunk plus direct dense skip paths~\cite{cheng2016wide} to serve multiple heterogeneous heads off one forward pass.
+
+\paragraph{Compiled trees, TinyML arenas, and in-kernel classifiers.}
+Three other systems families target microsecond, zero-allocation CPU inference. Compiled decision-tree engines such as Treelite~\cite{cho2018treelite} compile XGBoost~\cite{chen2016xgboost} ensembles into zero-dependency C code that executes in hundreds of nanoseconds to low microseconds on dense tabular telemetry, though they require an external feature pipeline for raw byte and $n$-gram streams. Embedded runtimes such as TensorFlow Lite Micro~\cite{david2021tensorflow} and compiler stacks such as TVM~\cite{chen2018tvm} eliminate runtime heap allocations via static arenas and hand-tuned SIMD kernels, targeting general tensor graphs rather than single-pass HTTP/text encoding with multi-head calibrated cascades. In networking, eBPF/XDP~\cite{hoiland2018xdp} enables sub-microsecond in-kernel packet filtering, and Reflex exposes a direct \texttt{SignalFrame} entry point so XDP or proxy filters that extract telemetry externally can invoke its SIMD core without FSPFE.
+
+\paragraph{Calibration, ordinal scoring, and cascades.}
+Uncalibrated neural logits are often overconfident. Post-hoc temperature scaling~\cite{guo2017calibration} rescales logits by a scalar $T > 0$ fitted on a held-out validation set to minimize Negative Log-Likelihood (NLL) without changing argmax predictions. For ordered targets, Soft Labels for Ordinal Regression (SORD)~\cite{diaz2019soft} replace one-hot targets with smooth unimodal distributions centered at the ground-truth rank. Early-exit networks~\cite{teerapittayanon2016branchynet}, selective classifiers~\cite{geifman2017selective}, and LLM cascades~\cite{chen2024frugalgpt} save compute by exiting early on confident inputs and routing uncertain cases to larger models. Reflex combines these mechanisms inside a 17 to 25\,KiB L1-resident weight budget.
+
+\section{Architecture}
+\label{sec:arch}
+
+Figure~\ref{fig:pipeline} shows the Klarion Reflex execution pipeline. Every hot-path activation and output struct (\texttt{SignalFrame}, \texttt{EvalScratch}, and \texttt{DecisionFrame}) is statically sized and 64-byte aligned via \texttt{\#[repr(C, align(64))]}; model weights live in contiguous row-major \texttt{Vec<f32>} buffers loaded once at startup. Callers pass reusable \texttt{EvalScratch} and \texttt{DecisionFrame} buffers so zero heap allocations occur during encoding, matrix multiplication, or head decoding.
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=11mm and 13mm,
+  box/.style={rectangle, rounded corners=3pt, draw=kslate, thick, fill=kbg, align=center, font=\small, inner sep=6pt, minimum height=14mm},
+  accent/.style={box, draw=kblue, fill=kblue!7},
+  fast/.style={box, draw=kteal, fill=kteal!8},
+  esc/.style={box, draw=kamber, fill=kamber!10},
+  arr/.style={-{Stealth[length=2.4mm]}, thick, color=kslate}
+]
+  \node[box, minimum width=31mm] (in) {\textbf{Borrowed Input}\\ \footnotesize \texttt{RequestView} / \texttt{RecordView}\\ \footnotesize (0 copies, 0 allocs)};
+  \node[accent, right=of in, minimum width=36mm] (fspfe) {\textbf{Stage 0: FSPFE}\\ \footnotesize Bounded 256\,KiB body\\ \footnotesize 32 dense + 96 sketch\\ \footnotesize $\rightarrow$ \texttt{SignalFrame} (576\,B)};
+  \node[fast, right=of fspfe, minimum width=35mm] (t0) {\textbf{Stage 1: Tier-0}\\ \footnotesize Linear SIMD GEMV\\ \footnotesize $\mathbf{W}_0 \mathbf{x} + \mathbf{b}_0$\\ \footnotesize $\min_m c_m \ge \tau_{\text{exit}}$?};
+  \node[box, right=18mm of t0, minimum width=37mm] (out) {\textbf{Typed \texttt{DecisionFrame}}\\ \footnotesize \texttt{Choice<K>}, \texttt{Score<L>}, \texttt{Noul}\\ \footnotesize Calibrated probs + $c_{\min}$};
+  \node[accent, below=12mm of t0, minimum width=44mm] (t1) {\textbf{Stage 2: Tier-1 Shared Trunk}\\ \footnotesize $\mathbf{h} = \mathrm{HardSwish}(\mathbf{W}_1 \mathbf{x} + \mathbf{b}_1)$\\ \footnotesize $\mathbf{z} = [\mathbf{x}_{\text{dense}} \,;\, \mathbf{h}]$ (Wide+Deep)};
+  \node[accent, below=12mm of out, minimum width=37mm] (bank) {\textbf{Fused Head Bank}\\ \footnotesize Single 4-row-tiled GEMV\\ \footnotesize $\boldsymbol{\ell} = \mathbf{W}_H \mathbf{z} + \mathbf{b}_H$\\ \footnotesize Per-head temp $T_m$};
+  \node[esc, below=12mm of fspfe, minimum width=36mm] (sys2) {\textbf{Tier-2 / System-2}\\ \footnotesize Escalated only if\\ \footnotesize $c_{\min} < \tau_{\text{esc}}$};
+
+  \draw[arr] (in) -- (fspfe);
+  \draw[arr] (fspfe) -- (t0);
+  \draw[arr] (t0) -- node[above, font=\scriptsize\bfseries, color=kteal] {yes (exit)} (out);
+  \draw[arr] (t0) -- node[right, font=\scriptsize, color=kslate] {no} (t1);
+  \draw[arr] (t1) -- (bank);
+  \draw[arr] (bank) -- (out);
+  \draw[arr, dashed, color=kamber] (out.east) -- ++(5mm,0) |- ($(bank.south)+(0,-6mm)$) -| node[pos=0.25, below, font=\scriptsize, color=kamber] {if $c_{\min} < \tau_{\text{esc}}$ (local Tier-2 or async/sync System-2)} (sys2.south);
+\end{tikzpicture}%
+}
+\caption{Klarion Reflex execution pipeline. Borrowed input slices are scanned once into a 64-byte-aligned \texttt{SignalFrame} (512\,B feature array, 576\,B padded struct). High-confidence inputs exit at Tier-0; remaining inputs traverse the Wide+Deep shared trunk and fused head bank. Low-confidence outputs set \texttt{needs\_escalation} for local Tier-2 or remote System-2 handling.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Stage 0: Fused Single-Pass Feature Encoder (FSPFE)}
+\label{sec:fspfe}
+
+All inputs map to a 64-byte-aligned \texttt{SignalFrame} holding a $D = 128$ single-precision feature array (512 bytes: 8 cache lines on \texttt{x86\_64}, 4 on Apple Silicon) plus 16 bytes of metadata (\texttt{ja4h\_hash}, \texttt{fast\_flags}, \texttt{bytes\_scanned}) padded to 576 bytes total. The feature vector splits into $D_{\text{dense}} = 32$ dense telemetry slots and $D_{\text{sketch}} = 96$ signed Count-Sketch channels. The encoder also provides slice-parameterized helpers (\texttt{encode\_text\_into\_slice}, \texttt{encode\_request\_into\_slice}) that write straight into any caller-supplied slice of width $D \ge 32$ in one pass with zero heap allocations.
+
+\paragraph{General-purpose text and record view.}
+\texttt{RecordView<'a>} accepts optional free-form UTF-8 text, a slice of borrowed key-value string fields, and up to 16 caller-supplied numeric floats (such as transaction amount, retry count, or token count). Slots 0--15 copy caller numerics directly. Slots 16--28 record text shape statistics (log length, word count, uppercase and digit ratios, exclamation and question-mark cues, brace density, non-ASCII byte ratio, field count, Shannon entropy, R\'enyi-2 collision entropy~\cite{renyi1961measures}, percent-encoding ratio, and symbol density); slots 29--31 are reserved (zero). Word tokens and character 3/4-grams hash via SplitMix64 mixing~\cite{steele2014fast} into the 96-channel signed Count-Sketch. Key-value fields derive per-key hash seeds so identical values under different keys (for example, \texttt{plan=error} vs.\ \texttt{status=error}) project into distinct directions. The sketch vector is L2-normalized so inputs of different lengths stay on a consistent logit scale.
+
+\paragraph{Zero-copy HTTP web-request view.}
+\texttt{RequestView<'a>} borrows method, path, query string, header slices, and body bytes directly from an HTTP server without copying. Body scanning is capped at 256\,KiB per request (and 4\,KiB for byte-histogram entropy and body $n$-gram sketching) to bound latency on large POST uploads; path, query, and headers are assumed bounded by the upstream HTTP parser. In one linear pass, FSPFE extracts and applies:
+\begin{itemize}
+  \item HTTP method class, protocol version, path depth, query parameter count, log body length, verified-identity flag, and optional rolling burst rate.
+  \item Wire-order JA4H-style header hash~\cite{foxio2023ja4h}, missing browser headers (\texttt{Accept-Language}, \texttt{Accept-Encoding}, \texttt{Sec-Fetch-*}, \texttt{Sec-Ch-Ua}), User-Agent class indicators, \texttt{X-Forwarded-For} hop count, and method-override flags (such as \texttt{GET} with \texttt{X-HTTP-Method-Override: DELETE}).
+  \item Inline stripping of UTF-8 zero-width obfuscation (\texttt{U+200B..U+200F}, \texttt{U+FEFF}) during $n$-gram hashing without allocating a sanitized copy, byte-prefiltered probe indicators (SQLi, SSRF, prototype pollution, path traversal, XSS/SSTI), \texttt{kg\_canary\_*} honeytoken checks, and Shannon/R\'enyi-2 payload entropy.
+\end{itemize}
+Callers in eBPF/XDP~\cite{hoiland2018xdp} or custom proxy filters that already extract telemetry can bypass FSPFE and invoke \texttt{classify\_frame\_into} directly on a populated \texttt{SignalFrame}.
+
+\subsection{Stage 1 and Stage 2: Wide+Deep Shared Trunk and Fused Head Bank}
+\label{sec:trunk}
+
+Let $\mathbf{x} \in \mathbb{R}^{D}$ denote the encoded feature vector, with $\mathbf{x}_{\text{dense}} = \mathbf{x}_{0:32}$. Suppose a schema defines $M$ heterogeneous decision heads whose raw logit dimensions sum to $L_{\text{tot}} = \sum_{m=1}^{M} d_m$ ($d_m = 1$ for \texttt{Noul}; $d_m = K_m$ for $K_m$-way \texttt{Choice}; $d_m = L_m$ for $L_m$-level \texttt{Score}).
+
+\paragraph{Tier-0 fast reflex path.}
+When enabled, Tier-0 computes a direct linear projection over all $L_{\text{tot}}$ logits:
+\begin{equation}
+  \boldsymbol{\ell}^{(0)} = \mathbf{W}_0 \mathbf{x} + \mathbf{b}_0, \qquad \mathbf{W}_0 \in \mathbb{R}^{L_{\text{tot}} \times D}.
+\end{equation}
+Each head applies its Tier-0 calibrated temperature $T_m^{(0)}$ and computes its confidence $c_m^{(0)} \in [0, 1]$ (Section~\ref{sec:primitives}). If $\min_{1 \le m \le M} c_m^{(0)} \ge \tau_{\text{exit}}$, inference returns immediately with \texttt{CascadeTier::Tier0FastReflex}.
+
+\paragraph{Tier-1 Wide+Deep shared trunk.}
+Inputs that miss Tier-0 evaluate a compact non-linear trunk of width $H$ (default $H=32$) using branchless HardSwish~\cite{howard2019searching}, $\phi(u) = u \cdot \mathrm{clip}(u + 3, 0, 6) / 6$:
+\begin{equation}
+  \mathbf{h} = \phi(\mathbf{W}_1 \mathbf{x} + \mathbf{b}_1), \qquad \mathbf{z} = \begin{bmatrix} \mathbf{x}_{\text{dense}} \\ \mathbf{h} \end{bmatrix} \in \mathbb{R}^{32 + H}.
+\end{equation}
+Concatenating $\mathbf{x}_{\text{dense}}$ directly alongside $\mathbf{h}$ follows the Wide+Deep design~\cite{cheng2016wide}: deterministic telemetry flags retain a linear skip path to every head, while $\mathbf{h}$ models non-linear interactions across dense telemetry and Count-Sketch channels.
+
+\paragraph{Fused parallel head bank.}
+Rather than storing separate weight matrices per head, Reflex packs all $M$ heads into one contiguous matrix $\mathbf{W}_H \in \mathbb{R}^{L_{\text{tot}} \times (32 + H)}$ and bias $\mathbf{b}_H \in \mathbb{R}^{L_{\text{tot}}}$. A single GEMV call computes every logit across all heads:
+\begin{equation}
+  \boldsymbol{\ell}^{(1)} = \mathbf{W}_H \mathbf{z} + \mathbf{b}_H.
+\end{equation}
+For the default 4-head web-defense preset ($D=128$, $H=32$, $L_{\text{tot}}=12$), Tier-0 performs 1,536 multiply-accumulates (MACs) and Tier-1 performs $32 \times 128 + 12 \times 64 = 4{,}864$ MACs. Total resident weight memory (both tiers combined) is 25.22\,KiB, fitting inside a single core's L1 data cache.
+
+\subsection{Typed Calibrated Primitives and Confidence Gating}
+\label{sec:primitives}
+
+From the contiguous logit slice $\boldsymbol{\ell}_m$ and calibrated temperature $T_m > 0$, each head decodes into one of three typed primitives:
+\begin{itemize}
+  \item \textbf{\texttt{Noul}} ($d_m = 1$): calibrated binary probability $p = \sigma(\ell_m / T_m)$, boolean trigger $p \ge \theta_m$, and distance-from-uncertainty confidence $c_m = |2p - 1| \in [0, 1]$.
+  \item \textbf{\texttt{Choice<K>}} ($d_m = K$): calibrated softmax $\mathbf{p} = \mathrm{softmax}(\boldsymbol{\ell}_m / T_m)$, argmax variant $\arg\max_k p_k$, top-1 minus top-2 margin, and normalized entropy confidence:
+  \begin{equation}
+    c_m = 1 - \frac{-\sum_{k=1}^{K} p_k \ln p_k}{\ln K} \in [0, 1].
+  \end{equation}
+  \item \textbf{\texttt{Score<L>}} ($d_m = L$): temperature-scaled softmax over $L$ ordered rubric levels $\{0, \dots, L-1\}$, returning both the argmax discrete level and the continuous expected score $\mathbb{E}[s] = \sum_{i=0}^{L-1} i \cdot p_i$, along with normalized entropy confidence $c_m$.
+\end{itemize}
+After decoding all $M$ heads, Reflex records $c_{\min} = \min_{1 \le m \le M} c_m$ and sets \texttt{needs\_escalation} whenever $c_{\min} < \tau_{\text{esc}}$. Gating on the minimum confidence across all heads ensures that a single uncertain head triggers escalation even when other heads are decisive.
+
+\subsection{Training, Calibration, and the \texttt{.kref} Wire Format}
+\label{sec:train}
+
+Klarion Reflex includes a self-contained, zero-dependency Rust trainer. During joint multi-task Tier-1 SGD with momentum ($0.85$) and cosine learning-rate decay~\cite{loshchilov2017sgdr} over Fisher-Yates-shuffled epochs, \texttt{Noul} heads optimize binary cross-entropy, \texttt{Choice} heads optimize categorical cross-entropy, and \texttt{Score} heads optimize unimodal soft-label cross-entropy~\cite{diaz2019soft} using a Gaussian rank kernel $q_i \propto \exp(-2.2 (i - y)^2)$ centered at ground-truth level $y$. Partial supervision (\texttt{HeadTarget::Ignore}) supports mixed datasets where not every record labels every head. When Tier-0 is enabled, a separate linear SGD pass fits $\mathbf{W}_0$ and $\mathbf{b}_0$ on the same training split.
+
+After weight training, each head independently fits a temperature scalar $T_m \in [0.25, 4.0]$ on a held-out validation split via log-spaced coarse search followed by local refinement to minimize NLL. Trained models serialize into the \texttt{.kref} binary format, carrying a magic header (\texttt{KREF}), version and precision flags, a 64-bit FNV-1a schema fingerprint (preventing silent schema/weight mismatches), per-head temperatures, weight tensors encoded as either lossless \texttt{f32} or per-row symmetric \texttt{int8} ($w_{r,c} \approx s_r \cdot q_{r,c}$), and a trailing IEEE 802.3 CRC32 checksum. Note that \texttt{int8} is currently a wire/storage compression format; \texttt{from\_kref\_bytes} dequantizes weights to \texttt{f32} at load time. In production services, \texttt{LiveReflex} wraps the immutable engine in an \texttt{RwLock<Arc<ReflexEngine>{>}} handle so edge nodes can hot-swap 4.5 to 7.0\,KiB \texttt{.kref} bundles without dropping in-flight requests.
+
+\subsection{SIMD Kernel Design and API Ergonomics}
+\label{sec:simd}
+
+On \texttt{aarch64}, \texttt{gemv\_f32\_neon\_4x} processes four output rows simultaneously while double-pumping two 4-wide NEON accumulators per row (8 floats per inner step via \texttt{vfmaq\_f32}). Keeping the input vector $\mathbf{x}$ live in vector registers across four rows cuts L1 load pressure by $4\times$, while dual accumulators hide the 3-cycle FMA pipeline latency on Apple Silicon and ARM Neoverse cores. On \texttt{x86\_64}, dot products dispatch at runtime to 4-accumulator AVX2+FMA (\texttt{\_mm256\_fmadd\_ps}); 4-row GEMV tiling is currently implemented on \texttt{aarch64} only, with \texttt{x86\_64} iterating row-by-row over \texttt{dot\_f32}.
+
+To avoid platform-dependent \texttt{libm} variability across operating systems and enable future \texttt{no\_std} deployment, Reflex implements portable range-reduced polynomial \texttt{fast\_exp} (degree-5 Horner Taylor polynomial with IEEE-754 exponent scaling, $<5\times 10^{-6}$ relative error verified across $[-20, 20]$) and \texttt{fast\_ln} (odd rational series on $[\sqrt{1/2}, \sqrt{2})$, $<3\times 10^{-5}$ absolute error).
+
+On the developer side, \texttt{define\_choice!} binds head outputs to compile-time Rust enums so callers branch with exhaustive \texttt{match} arms:
+\begin{lstlisting}
+define_choice! {
+    pub enum TrafficKind { Human, BenignBot, AiAgent, CredentialStuffer, ExploitProbe }
+}
+engine.classify_into(&req, &mut scratch, &mut out);
+let kind = out.heads[0].into_typed_choice::<TrafficKind, 5>().unwrap();
+match kind.choice {
+    TrafficKind::ExploitProbe if out.heads[1].score_expected().unwrap() >= 2.6 => block(),
+    TrafficKind::AiAgent if out.heads[2].as_noul().unwrap().triggered() => honeypot(),
+    _ => allow(),
+}
+\end{lstlisting}
+A thin \texttt{extern "C"} ABI (\texttt{klarion\_reflex.h}) with cached schema-fingerprint validation and a fail-closed RAII C++20 wrapper (\texttt{klarion\_reflex.hpp}) expose the compiled static library to C++, Go, Python, and Node.js hosts.
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+All benchmarks were executed on an Apple M2 Pro (10 cores: 6 performance cores with 128\,KiB L1d per core and 16\,MiB shared L2, plus 4 efficiency cores with 64\,KiB L1d per core and 4\,MiB shared L2; macOS 27.0.1 arm64), compiled with \texttt{rustc 1.99.1} (\texttt{opt-level=3}, fat LTO, \texttt{codegen-units=1}) and \texttt{clang++ 21.0} (\texttt{-std=c++20 -O3}). Every experiment in Sections~\ref{sec:exp-hw}--\ref{sec:exp-cascade} is reproduced by \texttt{paper-eval} and the repository's dataset fetch script.
+
+\paragraph{Zero-allocation verification.}
+We verified our hot-path memory claim in \texttt{tests/zero\_alloc.rs}, which wraps the system allocator with a counting \texttt{\#[global\_allocator]}. Across 10,000 consecutive iterations exercising all hot-path methods (Tier-0 early exit, Tier-0 miss to Tier-1, Tier-1 \texttt{classify\_into}, \texttt{classify\_text\_into}, \texttt{classify\_record\_into}, \texttt{classify\_with\_scratch}, and the C11 FFI \texttt{klarion\_reflex\_classify\_web}), total heap allocations were strictly \textbf{0}.
+
+\subsection{Hardware Kernel Ablations and Multi-Head Amortization}
+\label{sec:exp-hw}
+
+Table~\ref{tab:kernel} breaks down inference latency on the 4-head, 12-logit web-defense shape ($D=128$, $H=32$, 4,864 MACs at Tier-1; 1,536 MACs at Tier-0). All three bare Tier-1 variants evaluate the exact same trained preset weights, input frame, and full logit decoding (temperature scaling, argmax, margin, \texttt{Score<5>} expected value, and entropy). Moving from 4-way unrolled scalar dot products to 4-row-tiled double-pumped NEON cuts bare Tier-1 latency from 771.9\,ns to 253.5\,ns ($3.05\times$ speedup, 52.1\,ps/MAC).
+
+On Apple Silicon macOS, Apple's native \texttt{libm} \texttt{expf}/\texttt{logf} is 26.7\,ns faster per 4-head call than our portable degree-5 polynomial \texttt{fast\_exp}/\texttt{fast\_ln} (\texttt{fast\_math}: 253.5\,ns vs.\ 280.1\,ns bare). We keep the portable polynomial path by default for cross-OS determinism and zero \texttt{libm} assumptions, noting that macOS-only builds could reclaim $\sim$27\,ns by selecting \texttt{libm}. Full \texttt{ReflexEngine::classify\_frame\_into} adds $\sim$26\,ns over the bare kernel to write stack-allocated \texttt{DecisionFrame} payloads, giving 306.3\,ns mean at Tier-1 (294.9\,ns 64-call-window [\texttt{w64}] p50, 437.5\,ns \texttt{w64} p99), 173.1\,ns on a Tier-0 hit, and \textbf{490.4\,ns} on a Tier-0 miss (when both Tier-0 and Tier-1 execute). Because single sub-microsecond calls approach the 41.7\,ns ARM64 timer tick, frame quantiles in Table~\ref{tab:kernel} are computed over 4,096 windows of 64 calls (\texttt{w64}); microsecond end-to-end latencies in Table~\ref{tab:datasets} are true single-request quantiles (which include $\sim$20--40\,ns of per-call \texttt{Instant::now()} overhead).
+
+\begin{table}[t]
+\centering
+\caption{Hardware kernel ablation on Apple M2 Pro (\texttt{aarch64-neon-fma}), 4 heads / 12 logits ($D=128$, $H=32$). All bare variants evaluate identical trained preset weights and full head decoding. Frame percentiles (\texttt{w64}) are measured over 64-call windows. Tier-0 hit/miss omit \texttt{vs.\ Sc.} because they execute different MAC counts (1,536 and 6,400 vs.\ 4,864).}
+\label{tab:kernel}
+\footnotesize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+\textbf{Variant} & \textbf{MACs} & \textbf{Mean (ns)} & \textbf{ps/MAC} & \textbf{vs.\ Sc.} & \textbf{p50} & \textbf{p95} & \textbf{p99} & \textbf{p99.9} \\
+\midrule
+Scalar dot + \texttt{libm} (bare Tier-1) & 4,864 & 771.9 & 158.7 & $1.00\times$ & -- & -- & -- & -- \\
+NEON 4-row-tiled + \texttt{libm} (bare Tier-1) & 4,864 & 253.5 & 52.1 & $3.05\times$ & -- & -- & -- & -- \\
+NEON 4-row-tiled + portable \texttt{fast\_math} & 4,864 & 280.1 & 57.6 & $2.76\times$ & -- & -- & -- & -- \\
+\midrule
+Full \texttt{ReflexEngine} API (Tier-1 only) & 4,864 & 306.3 & 63.0 & $2.52\times$ & 294.9 & 354.8 & 437.5 & 662.8 \\
+Full \texttt{ReflexEngine} API (Tier-0 hit) & 1,536 & 173.1 & 112.7 & -- & 166.0 & 188.2 & 275.4 & 597.0 \\
+Full \texttt{ReflexEngine} API (Tier-0 miss) & 6,400 & 490.4 & 76.6 & -- & 472.7 & 559.2 & 684.2 & 1,086.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:amort-mc}(a) measures shared-trunk amortization as we scale from 1 to 12 parallel heads (4 to 36 logits, cycling \texttt{Choice<4>}, \texttt{Score<4>}, and \texttt{Noul}) against \emph{actual sequential execution} of $M$ matching independent engines. At $M=12$, one shared trunk takes 595.8\,ns (49.7\,ns/head, 25.3\,KiB) compared to 3,589.1\,ns (299.1\,ns/head, 202.6\,KiB) for 12 independent engines: a \textbf{$6.02\times$ latency speedup} and \textbf{$8.02\times$ weight reduction}. The super-linear gap above $M=4$ occurs because 8 to 12 separate engines (135.6 to 202.6\,KiB) spill past the 128\,KiB P-core L1d cache while the shared engine remains inside 25.3\,KiB.
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.0cm,
+  xlabel={Number of parallel decision heads ($M$)},
+  ylabel={Latency (ns)},
+  xtick={1,2,4,8,12},
+  ymin=0, ymax=4100,
+  legend style={font=\scriptsize, draw=kborder, at={(0.5,1.03)}, anchor=south, legend columns=1},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kslate, dashed, mark=square*, thick] coordinates {
+  (1,232.1) (2,472.9) (4,888.9) (8,2140.4) (12,3589.1)
+};
+\addlegendentry{Measured $M$ independent engines}
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (1,235.7) (2,277.8) (4,334.6) (8,487.3) (12,595.8)
+};
+\addlegendentry{Reflex shared trunk (total)}
+\addplot[color=kteal, mark=triangle*, thick] coordinates {
+  (1,235.7) (2,138.9) (4,83.7) (8,60.9) (12,49.7)
+};
+\addlegendentry{Reflex amortized (ns/head)}
+\end{axis}
+\end{tikzpicture}
+\caption{Measured shared-trunk amortization.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.0cm,
+  ymode=log,
+  xlabel={Worker threads (Apple M2 Pro: 6P + 4E cores)},
+  ylabel={Throughput (M req/s, log)},
+  xtick={1,2,4,6,8,10},
+  ymin=0.2, ymax=60,
+  ytick={0.3,1,3,10,30},
+  yticklabels={0.3,1,3,10,30},
+  legend style={font=\scriptsize, draw=kborder, at={(0.5,1.03)}, anchor=south, legend columns=1},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (1,4.91) (2,9.58) (4,18.53) (6,26.31) (8,30.11) (10,31.04)
+};
+\addlegendentry{\texttt{SignalFrame} (CSIC Tier-1)}
+\addplot[color=kteal, mark=square*, very thick] coordinates {
+  (1,0.33) (2,0.66) (4,1.25) (6,1.82) (8,1.97) (10,2.18)
+};
+\addlegendentry{E2E CSIC HTTP (\texttt{Arc})}
+\addplot[color=kamber, dashed, mark=triangle*, thick] coordinates {
+  (1,0.34) (2,0.65) (4,1.15) (6,1.69) (8,1.85) (10,1.99)
+};
+\addlegendentry{E2E CSIC HTTP (\texttt{LiveReflex})}
+\draw[dashed, color=kred, thick] (axis cs:6,0.2) -- (axis cs:6,60);
+\node[font=\tiny, color=kred, anchor=west] at (axis cs:6.15,0.35) {6 P-cores};
+\end{axis}
+\end{tikzpicture}
+\caption{Fixed-duration multi-core scaling (4,096 CSIC reqs).}
+\end{subfigure}
+\caption{(a) Measured shared-trunk execution vs.\ $M$ separate engines reduces per-head cost to 49.7\,ns at 12 heads ($6.02\times$ speedup). (b) Median of 5 fixed-duration multi-threaded trials across 4,096 rotating CSIC 2010 test requests peaks at 31.04\,M frames/s and 2.18\,M end-to-end HTTP req/s (\texttt{Arc}) vs.\ 1.99\,M req/s (\texttt{LiveReflex}) at 10 threads.}
+\label{fig:amort-mc}
+\end{figure}
+
+Figure~\ref{fig:amort-mc}(b) measures multi-threaded throughput (median of 5 fixed-duration 350\,ms trials after warmup, avoiding heterogeneous 6P+4E barrier straggler skew) using the trained CSIC 2010 Tier-1 engine rotating over 4,096 distinct CSIC test requests with pre-borrowed headers. Throughput scales monotonically from 4.91\,M to \textbf{31.04\,M frames/s} ($6.32\times$ across 6P+4E cores) and from 0.33\,M to \textbf{2.18\,M end-to-end HTTP req/s} ($6.58\times$) on raw \texttt{Arc<ReflexEngine>}. Acquiring \texttt{LiveReflex::snapshot()} (\texttt{RwLock::read()} + \texttt{Arc::clone()}) on every single HTTP request reaches \textbf{1.99\,M req/s} at 10 threads, adding a consistent 6\% to 9\% lock-read overhead across 4 to 10 threads (amortizable to near zero when snapshotted per connection or batch).
+
+\subsection{Public Benchmarks: CSIC 2010 HTTP, AG News, and SST-5}
+\label{sec:exp-datasets}
+
+We benchmark Reflex on three public datasets covering all three decision primitives:
+\begin{itemize}
+  \item \textbf{CSIC 2010 HTTP}~\cite{gimenez2010csic} (\texttt{Noul}): 97,065 raw HTTP/1.1 requests (72,000 normal, 25,065 anomalous covering SQLi, XSS, buffer overflow, CRLF injection, and parameter tampering; 74.2\% normal majority class), evaluated with a deterministic stratified 70/10/20 split (67,945 train / 9,706 val / 19,414 test). Proxy prefixes (\texttt{http://localhost:8080}) are stripped so paths match origin traffic.
+  \item \textbf{AG News}~\cite{zhang2015character} (\texttt{Choice<4>}): 120,000 training articles (shuffled into 110,000 train / 10,000 val) and 7,600 official test articles across four news classes.
+  \item \textbf{SST-5}~\cite{socher2013recursive} (\texttt{Score<5>}): 8,544 train, 1,101 validation, and 2,210 test sentences labeled on a 5-point ordinal sentiment scale ($\{0,\dots,4\}$), evaluated across 5 random seeds (mean $\pm$ sample std, $n-1$).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Evaluation on real public datasets at default L1-tiny width ($D=128$, $H=32$). Sizes are exact binary KiB ($\text{bytes}/1024$) of serialized \texttt{.kref} bundles (including Tier-0 weights for CSIC/AG; \texttt{int8} dequantizes to \texttt{f32} at load time). Latency columns report true single-request zero-allocation end-to-end p50 / p99 on Tier-1. CSIC and AG News are single-seed runs; SST-5 reports 5-seed means ($\pm$ sample std on accuracy; full sample std values in text).}
+\label{tab:datasets}
+\footnotesize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{llrrrrrrr}
+\toprule
+\textbf{Dataset} & \textbf{Variant} & \textbf{Acc} & \textbf{P / R} & \textbf{F1 / MAE} & \textbf{AUC} & \textbf{ECE $\downarrow$} & \textbf{Size} & \textbf{p50 / p99} \\
+\midrule
+\multirow{3}{*}{CSIC 2010}
+  & Uncal. ($T=1.00$) & 90.88\% & 94.4 / 68.8\% & 79.56\% & 0.9651 & 0.0171 & 16.98\,KiB & -- \\
+  & Cal. ($T^*=0.80$) & 90.88\% & 94.4 / 68.8\% & 79.56\% & 0.9651 & 0.0176 & 16.98\,KiB & 2.04 / 11.17\,$\mu$s \\
+  & \texttt{int8} \texttt{.kref} & 90.90\% & 94.3 / 69.0\% & 79.65\% & 0.9652 & 0.0190 & \textbf{4.55\,KiB} & -- \\
+\midrule
+\multirow{3}{*}{AG News}
+  & Uncal. ($T=1.00$) & 60.97\% & -- & 61.13\% & -- & 0.0070 & 19.26\,KiB & -- \\
+  & Cal. ($T^*=1.01$) & 60.97\% & -- & 61.13\% & -- & 0.0079 & 19.26\,KiB & 3.38 / 10.04\,$\mu$s \\
+  & \texttt{int8} \texttt{.kref} & 61.11\% & -- & 61.26\% & -- & 0.0099 & \textbf{5.17\,KiB} & -- \\
+\midrule
+\multirow{2}{*}{SST-5}
+  & Ordinal \texttt{Score<5>} & 29.57$\pm$0.97\% & W1: 65.67\% & 1.1128 & -- & 0.0120 & 17.49\,KiB & -- \\
+  & One-hot \texttt{Choice<5>} & 29.55$\pm$1.17\% & W1: 65.43\% & 1.1151 & -- & 0.0129 & 17.49\,KiB & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:datasets} summarizes the $D=128$ results:
+\begin{enumerate}
+  \item \textbf{CSIC 2010 HTTP accuracy, operating points, and wire compression.} At $D=128$, Tier-1 achieves 90.88\% accuracy (94.41\% precision, 68.75\% recall, 79.56\% F1, 0.9651 ROC-AUC) at 2.04\,$\mu$s median single-request end-to-end latency (3.19\,$\mu$s mean, 11.17\,$\mu$s p99, 22.04\,$\mu$s p99.9). Under the 74.2\% normal class balance, the default $\theta=0.50$ threshold favors precision; because ROC-AUC is 0.9651, operators needing higher detection coverage can lower $\theta$ (reaching 66.53\% recall at 1\% FPR and 78.12\% recall at 5\% FPR) or escalate uncertain traffic (Section~\ref{sec:exp-cascade}). On these shallow L2-regularized models ($H=32$), uncalibrated logits are already well calibrated ($\mathrm{ECE}=0.007$--$0.017$), so validation temperature scaling ($T^*=0.801$) yields a modest NLL reduction (0.2121 to 0.2102) with ECE within 0.001. Symmetric \texttt{int8} wire quantization shrinks the \texttt{.kref} bundle by $3.73\times$ (17,383\,B to 4,655\,B = 4.55\,KiB) with no accuracy or F1 degradation (90.90\% acc, 79.65\% F1 within quantization noise).
+  \item \textbf{AG News and SST-5 at $D=128$.} On AG News, 96 Count-Sketch buckets suffer heavy vocabulary collisions, capping $D=128$ accuracy at 60.97\% (with $\mathrm{ECE}=0.007$--$0.010$ and 3.38\,$\mu$s p50). On 5-seed SST-5, ordinal \texttt{Score<5>} vs.\ one-hot \texttt{Choice<5>} yields small differences within one standard deviation (MAE $1.1128 \pm 0.0026$ vs.\ $1.1151 \pm 0.0025$; Within-1 $65.67 \pm 1.58\%$ vs.\ $65.43 \pm 0.85\%$; ECE $0.0120 \pm 0.0049$ vs.\ $0.0129 \pm 0.0065$), confirming that at $D=128$ the bag-of-$n$-grams representation is the primary bottleneck on fine-grained sentiment rather than the head loss.
+\end{enumerate}
+
+\paragraph{Feature ablation and 5-seed 3-head joint evaluation on CSIC 2010.}
+Because FSPFE includes deterministic HTTP probe indicators in its 32 dense channels, Table~\ref{tab:csic-abl}(a) isolates how much each architectural component contributes on the 19,414 stratified CSIC test requests. To test heterogeneous multi-head trunk sharing on real HTTP inputs without synthetic traffic, Table~\ref{tab:csic-abl}(b) pairs the genuine CSIC anomaly label (\texttt{Noul}) with two deterministic request-derived auxiliary targets constructed from CSIC metadata: URL endpoint surface category (\texttt{Choice<3>}: auth/checkout, catalog/cart, static/other from URL path) and ordinal payload size tier (\texttt{Score<4>}: none, $\le 64$\,B, $\le 160$\,B, $> 160$\,B from query+body length), evaluated across 5 random seeds.
+
+\begin{table}[t]
+\centering
+\caption{CSIC 2010 (a) feature and architecture ablation at $D=128$, and (b) 5-seed 3-head joint shared trunk (\texttt{Noul} anomaly + request-derived \texttt{Choice<3>} surface + \texttt{Score<4>} payload tier) vs.\ three independent single-head models on the same 19,414 stratified test requests.}
+\label{tab:csic-abl}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+\textbf{(a) Feature / Architecture Ablation} & \textbf{Acc} & \textbf{Prec} & \textbf{Rec} & \textbf{F1} & \textbf{AUC} & \textbf{ECE $\downarrow$} \\
+\midrule
+Dense-only (32 HTTP features, no sketch) & 80.07\% & 98.97\% & 23.06\% & 37.40\% & 0.8128 & 0.0176 \\
+Linear-only (Tier-0, all 128 features) & 80.92\% & 75.21\% & 38.97\% & 51.34\% & 0.8672 & 0.0389 \\
+Sketch-only (96 $n$-gram lanes, no dense) & 87.94\% & 86.26\% & 63.38\% & 73.07\% & 0.9438 & \textbf{0.0062} \\
+\textbf{Full Wide+Deep (32 dense + 96 sketch)} & \textbf{90.88\%} & 94.41\% & \textbf{68.75\%} & \textbf{79.56\%} & \textbf{0.9651} & 0.0176 \\
+\midrule
+\textbf{(b) 5-Seed 3-Head Joint Benchmark} & \textbf{Anom Acc} & \textbf{Anom F1} & \textbf{Surf Acc} & \textbf{Tier Acc} & \textbf{Frame (ns)} & \textbf{RAM (KiB)} \\
+\midrule
+\textbf{Joint 3-head shared trunk} & \textbf{91.39$\pm$0.38\%} & \textbf{82.46$\pm$0.65\%} & 99.95$\pm$0.06\% & 98.33$\pm$0.08\% & \textbf{269.4} & \textbf{18.16} \\
+3 independent single-head models & 90.99$\pm$0.38\% & 80.38$\pm$1.07\% & 99.60$\pm$0.80\% & 98.38$\pm$0.25\% & 659.0 & 50.41 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:csic-abl}(a) shows that hardcoded HTTP indicators alone capture only 23.06\% recall (37.40\% F1) and a flat linear classifier on all 128 features reaches 51.34\% F1. Adding the Count-Sketch and non-linear Wide+Deep trunk raises recall to 68.75\%, F1 to 79.56\% ($+42.2$ points over dense-only, $+28.2$ over linear-only, $+6.5$ over sketch-only), and AUC to 0.9651. Table~\ref{tab:csic-abl}(b) shows that sharing one 32-unit hidden layer across all three heterogeneous heads runs $2.45\times$ faster (269.4\,ns vs.\ 659.0\,ns), uses $2.78\times$ less RAM (18.16 vs.\ 50.41\,KiB), preserves the auxiliary targets (99.95\% surface, 98.33\% tier), and improves genuine CSIC anomaly F1 by a paired $+2.09 \pm 1.36$ percentage points across 5 seeds (82.46\% vs.\ 80.38\%).
+
+\subsection{The 128\,KiB P-Core L1d Cache Cliff and Sketch Width Scaling}
+\label{sec:exp-cliff}
+
+To measure the trade-off between Count-Sketch capacity and CPU cache residency, we sweep input widths $D \in \{128, 256, 512, 1024, 2048, 4096\}$ using the exact same Wide+Deep architecture ($\mathbf{z} = [\mathbf{x}_{\text{dense}}; \mathbf{h}]$, $H=32$), single-pass \texttt{encode\_*\_into\_slice} encoders, and shuffled momentum SGD across all widths. To keep the 6-width sweep tractable, Figure~\ref{fig:cliff}(b) uses a reduced training budget (60,000 AG News train / 8 epochs; 30,000 stratified CSIC train / 10 epochs, evaluated on the full 7,600 / 19,414 test sets), which explains why its $D=128$ baseline sits below Table~\ref{tab:datasets}'s full-split 15/22-epoch runs (57.89\% vs.\ 60.97\% AG News; 66.24\% vs.\ 79.56\% CSIC F1).
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.1cm,
+  xmode=log, ymode=log,
+  log basis x=2,
+  xlabel={Active tier working-set size (KiB)},
+  ylabel={GEMV latency (ns)},
+  xtick={8,16,32,64,128,256,512},
+  xticklabels={8,16,32,64,128,256,512},
+  legend pos=north west,
+  legend style={font=\scriptsize, draw=kborder},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kteal, mark=square*, very thick] coordinates {
+  (6.55,54.4) (13.05,110.9) (26.05,224.5) (52.05,448.5) (104.05,906.1) (208.05,3009.6)
+};
+\addlegendentry{Tier-0 GEMV ($D{=}128\text{--}4096$)}
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (19.67,182.5) (36.17,328.6) (69.17,631.7) (135.17,1516.7) (267.17,3994.6) (531.17,8390.7)
+};
+\addlegendentry{Tier-1 GEMV ($D{=}128\text{--}4096$)}
+\draw[dashed, color=kred, thick] (axis cs:128,40) -- (axis cs:128,12000);
+\node[font=\tiny, color=kred, anchor=west, align=left] at (axis cs:138,110) {128\,KiB P-core\\L1d boundary};
+\end{axis}
+\end{tikzpicture}
+\caption{4-head GEMV latency vs.\ working-set KiB.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.1cm,
+  xmode=log, ymode=linear,
+  log basis x=2,
+  xlabel={Input dimension $D$ (exact Wide+Deep)},
+  ylabel={Held-out test metric (\%)},
+  xtick={128,256,512,1024,2048,4096},
+  xticklabels={128,256,512,1024,2048,4096},
+  ymin=50, ymax=100,
+  legend pos=south east,
+  legend style={font=\scriptsize, draw=kborder},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kteal, mark=square*, very thick] coordinates {
+  (128,86.90) (256,88.63) (512,91.89) (1024,90.30) (2048,93.02) (4096,94.93)
+};
+\addlegendentry{CSIC 2010 Accuracy}
+\addplot[color=kamber, dashed, mark=triangle*, thick] coordinates {
+  (128,66.24) (256,74.49) (512,82.16) (1024,83.18) (2048,84.51) (4096,89.32)
+};
+\addlegendentry{CSIC 2010 F1}
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (128,57.89) (256,70.01) (512,75.96) (1024,80.08) (2048,85.54) (4096,87.22)
+};
+\addlegendentry{AG News Accuracy}
+\draw[dashed, color=kred, thick] (axis cs:768,50) -- (axis cs:768,100);
+\node[font=\tiny, color=kred, anchor=east] at (axis cs:720,97) {Tier-1 L1d};
+\node[font=\tiny, color=kred, anchor=west] at (axis cs:820,97) {L2};
+\end{axis}
+\end{tikzpicture}
+\caption{1-head accuracy/F1 vs.\ sketch width $D$.}
+\end{subfigure}
+\caption{L1d-to-L2 cache cliff on an Apple M2 Pro performance core (128\,KiB L1d). (a) Median of 5 GEMV trials for a 4-head/12-logit model plotted against each tier's active working set aligns both inflections cleanly on 128\,KiB: Tier-1 jumps $2.40\times$ at $D=512 \rightarrow 1024$ (69.2 to 135.2\,KiB) and Tier-0 jumps $3.32\times$ at $D=2048 \rightarrow 4096$ (104.1 to 208.1\,KiB). (b) Exact 1-head Wide+Deep accuracy across $D$ under the reduced sweep budget (8 epochs on 60k AG News; 10 epochs on 30k CSIC).}
+\label{fig:cliff}
+\end{figure}
+
+Figure~\ref{fig:cliff}(a) plots each tier's GEMV latency (median of 5 trials after warmup for the 4-head/12-logit shape) against its own active working-set size (weights plus input vector). Both curves scale linearly inside L1d and inflect sharply at Apple M2 Pro's \textbf{128\,KiB P-core L1d boundary}:
+\begin{itemize}
+  \item \textbf{Tier-1} scales sub-linearly inside 128\,KiB ($1.80\times$ from $D=128 \rightarrow 256$ at 19.7 to 36.2\,KiB; $1.92\times$ from $D=256 \rightarrow 512$ at 36.2 to 69.2\,KiB), then jumps $2.40\times$ at $D=512 \rightarrow 1024$ (69.2 to 135.2\,KiB, crossing 128\,KiB) and $2.63\times$ at $D=1024 \rightarrow 2048$.
+  \item \textbf{Tier-0} scales at an exact $2.00\times$--$2.04\times$ per doubling through $D=2048$ (6.6 to 104.1\,KiB, 54.4 to 906.1\,ns), then jumps $3.32\times$ when crossing 128\,KiB at $D=4096$ (208.1\,KiB, 3,009.6\,ns).
+\end{itemize}
+Figure~\ref{fig:cliff}(b) shows the matching 1-head accuracy curves. On CSIC 2010, $D=512$ (still L1d-resident at 631.7\,ns 4-head GEMV) reaches 91.89\% accuracy / 82.16\% F1 / 0.9774 AUC, and $D=4096$ reaches \textbf{94.93\% accuracy / 89.32\% F1 / 0.9889 AUC}. On AG News, accuracy climbs from 57.89\% ($D=128$) to \textbf{87.22\%} at $D=4096$ (16.2\,$\mu$s measured single-pass end-to-end text latency, 513.1\,KiB 1-head weights). On the exact same hardware, feature encoder, training budget, and optimizer (momentum SGD $\mu=0.85$ with cosine decay), a flat $D=4096$ linear hashed baseline reaches 85.11\% on AG News (8.9\,$\mu$s) and 83.65\% / 53.70\% F1 on CSIC 2010 (8.9\,$\mu$s), confirming that Wide+Deep's non-linear trunk provides a $+35.6$ F1-point advantage on HTTP anomaly detection and $+2.11$ accuracy points on AG News.
+
+\subsection{Three-Tier Confidence Cascade Analysis}
+\label{sec:exp-cascade}
+
+Figure~\ref{fig:cascade} evaluates both confidence-gated cascade transitions on the 19,414 stratified CSIC 2010 test requests using the 1-head CSIC model (199.5\,ns Tier-1 frame latency vs.\ 306.3\,ns for the 4-head preset in Table~\ref{tab:kernel}).
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.0cm,
+  xlabel={Mean frame latency (ns)},
+  ylabel={CSIC 2010 test metric (\%)},
+  xmin=20, xmax=235,
+  ymin=45, ymax=96,
+  legend style={font=\scriptsize, draw=kborder, at={(0.5,1.03)}, anchor=south, legend columns=1},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (31.8,80.92) (98.7,87.01) (139.2,90.02) (152.4,90.29) (154.5,90.52) (182.3,90.64) (209.1,90.87) (217.4,90.88)
+};
+\addlegendentry{Cascade Accuracy (8 $\tau_{\text{exit}}$)}
+\addplot[color=kteal, mark=square*, very thick] coordinates {
+  (31.8,51.34) (98.7,68.47) (139.2,77.23) (152.4,77.95) (154.5,78.57) (182.3,78.91) (209.1,79.53) (217.4,79.56)
+};
+\addlegendentry{Cascade F1 (8 $\tau_{\text{exit}}$)}
+\addplot[color=kred, only marks, mark=diamond*, mark size=3pt] coordinates {
+  (199.5,90.88) (199.5,79.56)
+};
+\addlegendentry{Tier-1 only (no Tier-0)}
+\node[font=\tiny, color=kslate, anchor=south] at (axis cs:39,82.5) {$\tau=0$};
+\node[font=\tiny, color=kslate, anchor=south] at (axis cs:154,91.8) {$\tau=0.85$};
+\node[font=\tiny, color=kred, anchor=north] at (axis cs:215,89.0) {$\tau=0.98$};
+\end{axis}
+\end{tikzpicture}
+\caption{All 8 Tier-0 exit thresholds vs.\ Tier-1 only.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\textwidth, height=5.0cm,
+  xlabel={Traffic escalated from $D=128$ (\%)},
+  ylabel={CSIC 2010 test metric (\%)},
+  xmin=0, xmax=46,
+  ymin=78, ymax=101,
+  legend style={font=\scriptsize, draw=kborder, at={(0.5,1.03)}, anchor=south, legend columns=1},
+  grid=major, grid style={dashed, gray!25},
+  tick label style={font=\scriptsize},
+  label style={font=\footnotesize}
+]
+\addplot[color=kblue, mark=*, very thick] coordinates {
+  (0.0,90.88) (6.3,92.93) (12.7,94.56) (19.9,96.27) (24.8,97.76) (30.8,99.08) (40.5,99.69) (43.4,99.85)
+};
+\addlegendentry{Local Acc (selective)}
+\addplot[color=kamber, mark=triangle*, thick] coordinates {
+  (0.0,79.56) (6.3,82.58) (12.7,85.33) (19.9,89.06) (24.8,93.30) (30.8,97.08) (40.5,99.06) (43.4,99.52)
+};
+\addlegendentry{Local F1 (selective)}
+\addplot[color=kteal, dashed, mark=square*, thick] coordinates {
+  (0.0,79.56) (6.3,83.19) (12.7,85.21) (19.9,86.59) (24.8,87.47) (30.8,87.86) (40.5,87.87)
+};
+\addlegendentry{Live Combined F1 ($D{=}128{\rightarrow}1024$)}
+\end{axis}
+\end{tikzpicture}
+\caption{Selective accuracy and live $D{=}128{\rightarrow}1024$ cascade.}
+\end{subfigure}
+\caption{Three-tier confidence cascade on 1-head CSIC 2010 (19,414 test requests). (a) All 8 measured $\tau_{\text{exit}}$ thresholds alongside Tier-1 only: $\tau_{\text{exit}}=0.85$ cuts mean frame latency by 22.5\% vs.\ Tier-1 alone, whereas $\tau_{\text{exit}} \ge 0.95$ becomes slower due to the Tier-0 miss penalty. (b) Selective local accuracy/F1 and live-timed combined end-to-end F1 when escalating uncertain requests to a full-split local $D=1024$ Tier-2 model.}
+\label{fig:cascade}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Tier-0 $\rightarrow$ Tier-1 early exit (Figure~\ref{fig:cascade}(a)):} Plotting all 8 measured $\tau_{\text{exit}}$ thresholds alongside Tier-1 only highlights an important operational boundary. At $\tau_{\text{exit}} = 0.85$, 43.0\% of requests exit at Tier-0 and mean frame latency drops by 22.5\% relative to pure Tier-1 (154.5\,ns vs.\ 199.5\,ns) while keeping accuracy at 90.52\% (0.36 percentage points below Tier-1). At $\tau_{\text{exit}} \ge 0.95$, fewer than 5.2\% of requests exit at Tier-0, so the Tier-0 miss penalty pushes mean latency to 209.1--217.4\,ns, slower than running Tier-1 directly (199.5\,ns). Tier-0 should therefore be enabled only when $\tau_{\text{exit}}$ yields at least a $\sim$25--30\% early-exit rate.
+  \item \textbf{Tier-1 $\rightarrow$ local Tier-2 and remote System-2 escalation (Figure~\ref{fig:cascade}(b)):} Escalating even 12.7\% of traffic synchronously to a remote 70\,ms System-2 API would raise expected end-to-end latency to $\sim$8.9\,ms, breaking microsecond budgets. Remote System-2 escalation is therefore best used asynchronously for shadow logging, step-up challenges, or relabeling, where the locally decided 87.3\% reaches 94.56\% accuracy (and 99.08\% accuracy / 97.08\% F1 at 30.8\% escalation). For strictly synchronous microsecond budgets, we timed a live two-stage cascade escalating uncertain $D=128$ traffic to a local $D=1024$ Tier-2 model trained on the same full 67,945-request split. Escalating 12.7\% lifts combined end-to-end accuracy to \textbf{93.15\%} and combined F1 from 79.56\% to \textbf{85.21\%} ($+5.65$ points) at \textbf{4.54\,$\mu$s} live mean latency (28.8\% faster than running $D=1024$ on every request at 6.38\,$\mu$s / 93.74\% acc / 87.51\% F1), while escalating 30.8\% reaches \textbf{94.04\% accuracy / 87.86\% F1} at 5.99\,$\mu$s.
+\end{itemize}
+
+\subsection{System Context Comparison}
+\label{sec:exp-compare}
+
+Table~\ref{tab:compare} summarizes directly measured Klarion Reflex configurations and matched-optimizer $D=4096$ linear hashed baselines on Apple M2 Pro alongside published figures from reference text-classification and System-1 architectures.
+
+\begin{table}[t]
+\centering
+\caption{Comparison across classification tiers. Rows marked $\dagger$ are directly measured on Apple M2 Pro on identical datasets (reporting AG News Acc and CSIC Acc / F1). External rows report figures published directly in the cited papers (\texttt{FastText.zip}~\cite{joulin2016fasttextzip,joulin2017bag}, DistilBERT~\cite{sanh2019distilbert}, Jev~\cite{typesafe2026jev}); metrics not reported in the cited source are marked ``n/r''.}
+\label{tab:compare}
+\footnotesize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabularx}{\textwidth}{X l r r r c}
+\toprule
+\textbf{System / Configuration} & \textbf{Exec.} & \textbf{Latency / req} & \textbf{Footprint} & \textbf{AG / CSIC (F1)} & \textbf{0-Alloc} \\
+\midrule
+Reflex $D{=}128$ (4-head frame, T0 / T1)$^\dagger$ & SIMD & 0.17 / 0.31\,$\mu$s & 25.2\,KiB RAM & -- & Yes \\
+Reflex $D{=}128$ (E2E CSIC / AG p50)$^\dagger$ & SIMD & 2.04 / 3.38\,$\mu$s & 4.6--5.2\,KiB wire & 61.0 / 90.9\% (79.6) & Yes \\
+Reflex $D{=}128{\rightarrow}1024$ live cascade$^\dagger$ & SIMD & 4.54\,$\mu$s mean & 145\,KiB RAM & -- / 93.2\% (85.2) & Yes$^*$ \\
+Linear hashed $D{=}4096$ baseline$^\dagger$ & SIMD & 8.9\,$\mu$s mean & 16--64\,KiB RAM & 85.1 / 83.7\% (53.7) & Yes$^*$ \\
+Reflex $D{=}4096$ Wide+Deep (L2)$^\dagger$ & SIMD & 16.2\,$\mu$s (AG) & 513\,KiB RAM & 87.2 / 94.9\% (89.3) & Yes$^*$ \\
+\midrule
+\texttt{FastText.zip} (\texttt{.ftz} / raw)~\cite{joulin2016fasttextzip,joulin2017bag} & CPU & n/r & 64\,KiB--1.6 / 387\,MB & 91.2--92.5\% / -- & No \\
+DistilBERT (FP32)~\cite{sanh2019distilbert} & CPU & n/r & 207\,MB (66M) & n/r / -- & No \\
+Remote System-1 API (Jev)~\cite{typesafe2026jev} & Cloud & $\sim$70--500\,ms & Cloud & -- & N/A \\
+\bottomrule
+\end{tabularx}
+\vspace{2pt}
+\raggedright\scriptsize $^*$Variable-width sweeps pre-allocate reusable feature/scratch slices once at startup and perform zero per-request allocations during inference via \texttt{encode\_*\_into\_slice}; the core crate fixes $D=128$ on the stack. \texttt{FastText.zip} reaches higher AG News accuracy than $D=4096$ Reflex by hashing bigrams into $O(10^6)$ vocabulary buckets before product quantization, whereas Reflex uses 4,064 Count-Sketch lanes.
+\end{table}
+
+\section{Limitations, Threat Model, and Future Work}
+\label{sec:limitations}
+
+Our design has five main limitations and security considerations:
+\begin{itemize}
+  \item \textbf{Bag-of-$n$-grams semantic ceiling.} Count-Sketch encodings do not model long-range word order, negation scope, or compositional syntax. Tasks requiring compositional syntax or world knowledge (such as SST-5) should use Reflex as a front-end filter and escalate low-confidence cases to a transformer or LLM.
+  \item \textbf{Security and adversarial threat model.} When deployed for inline web defense, Reflex exposes concrete adversarial surfaces: (1) \emph{Tier-0 early-exit bypass}: because linear Tier-0 achieves only 38.97\% recall on CSIC, an attacker may pad an exploit with benign headers/tokens so Tier-0 exits early with high benign confidence ($c_{\min}^{(0)} \ge \tau_{\text{exit}}$), bypassing Tier-1 entirely; security-critical routes should either disable Tier-0 or require stricter $\tau_{\text{exit}}$; (2) \emph{4\,KiB body sketch cap and unbounded metadata}: capping body sketching and entropy at 4\,KiB lets an attacker prepend 4\,KiB of benign padding ahead of an exploit payload (though probe scanning covers 256\,KiB), while \texttt{path}, \texttt{query}, \texttt{headers}, and \texttt{RecordView} fields rely on upstream parser bounds to avoid CPU-DoS; (3) \emph{canonicalization and white-box collisions}: raw-byte probe indicators do not perform URL decoding or SQL comment stripping, zero-width stripping runs inside $n$-gram hashing but not ahead of probe scanning, User-Agent prefix checks are soft heuristics rather than trust boundaries, and public SplitMix64 seeds allow white-box Count-Sketch collision crafting; (4) \emph{escalation-DoS and bundle integrity}: adversaries can craft borderline inputs forcing $c_{\min} < \tau_{\text{esc}}$, and \texttt{.kref} CRC32 detects corruption rather than tampering. Production deployments should rate-limit synchronous escalations, use per-tenant keyed hash seeds, normalize/strip zero-width bytes ahead of probe scanning, and verify cryptographic signatures (such as Ed25519) before hot-swapping \texttt{.kref} bundles.
+  \item \textbf{Single-SoC evaluation and \texttt{x86\_64} tiling gap.} All measurements in this paper come from an Apple M2 Pro laptop SoC. Server \texttt{x86\_64} (Intel Xeon / AMD EPYC) and AWS Graviton evaluations remain future work, as does extending 4-row GEMV tiling to \texttt{x86\_64} AVX2+FMA.
+  \item \textbf{Fixed $D=128$ in the core crate and dataset drift.} The core crate hardcodes $D=128$ to guarantee 576-byte stack frames; exposing const generics (\texttt{SignalFrame<const D: usize>}) would let open-vocabulary deployments adopt $D \in \{512, 1024, 4096\}$ directly on the stack. CSIC 2010 is a reproducible public baseline, but it reflects simulated 2010-era HTTP/1.1 e-commerce traffic rather than modern HTTP/2+ APIs and autonomous agents; production deployments require periodic relabeling from escalated verdicts and \texttt{.kref} hot-swaps.
+  \item \textbf{Wire-only \texttt{int8} quantization.} Executing Tier-0 directly on quantized \texttt{int8} activations via ARM \texttt{sdot} (\texttt{vdotq\_s32}) and x86 VNNI would cut L1/L2 bandwidth by up to $4\times$ for wider ($D \ge 512$) models without dequantizing to \texttt{f32}.
+\end{itemize}
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced Klarion Reflex, a zero-dependency, L1-resident System-1 multi-head classifier architecture for high-throughput web requests and structured routing. Pairing a zero-allocation single-pass feature encoder with a Wide+Deep shared trunk, 4-row-tiled NEON SIMD kernels, per-head temperature calibration, and a three-tier confidence cascade brings typed calibrated multi-head decisions down to 173.1 to 306.3\,ns per feature frame and 2.04 to 3.38\,$\mu$s median end-to-end latency from raw HTTP or UTF-8 text. Across CSIC 2010 HTTP, AG News, and SST-5, Reflex demonstrates $6.02\times$ multi-head amortization at 12 heads, $2.45\times$ speedup with $2.78\times$ smaller RAM on a 5-seed 3-head CSIC workload, and $3.73\times$ wire compression via \texttt{int8} \texttt{.kref} bundles (4.55\,KiB). Live two-stage $D=128 \rightarrow D=1024$ cascading reaches 93.15\% accuracy and 85.21\% F1 at 4.54\,$\mu$s mean latency, while our width sweep maps the 128\,KiB P-core L1d-to-L2 cache cliff up to $D=4096$. Source code, C11/C++20 headers, and reproducible evaluation harnesses are MIT-licensed at \url{https://github.com/klarionsh/klarion-reflex}.
+
+{\small
+\setlength{\bibsep}{2.5pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+}
+
+\end{document}

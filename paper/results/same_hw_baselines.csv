@@ -1,0 +1,4 @@
+baseline,dataset,acc,f1,e2e_us,weight_kib
+linear_hashed_d4096,ag_news,0.8511,,8.93,64.02
+widedeep_d4096_e2e,ag_news,,,16.15,513.14
+linear_hashed_d4096,csic2010,0.8365,0.5370,8.87,16.00
