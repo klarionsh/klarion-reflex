@@ -1,0 +1,31 @@
+[package]
+name = "klarion-reflex"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "General-purpose, zero-dependency, SIMD-accelerated System-1 multi-head classifier architecture for web requests and structured routing at scale."
+homepage = "https://klarion.sh"
+repository = "https://github.com/klarionsh/klarion-reflex"
+readme = "README.md"
+keywords = ["klarion", "classifier", "simd", "routing", "system1"]
+categories = ["algorithms", "network-programming", "web-programming::http-server"]
+
+[lib]
+name = "klarion_reflex"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "reflex-bench"
+path = "src/bin/reflex-bench.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
